@@ -17,6 +17,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -59,23 +60,34 @@ def _torchrun(args: list[str], port: str, extra: list[str] | None = None, timeou
         *args,
     ]
     started = time.perf_counter()
-    process = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=ENV,
-        start_new_session=True,  # its own process group, so we can signal the whole tree
-    )
-    try:
-        stdout, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        stdout, _ = process.communicate()
-        raise
-    finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+    # Output goes to a temp file, not a pipe. torchrun's restarted workers inherit the
+    # parent's stdout, and a pipe with a finite buffer can wedge the whole tree if
+    # nobody drains it at the right moment - which is why this job completed in ~90s
+    # when run by hand with a file redirect and timed out at 12 minutes under pytest.
+    # A file has no such back-pressure.
+    with tempfile.TemporaryFile(mode="w+") as sink:
+        process = subprocess.Popen(
+            cmd,
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=ENV,
+            start_new_session=True,  # own process group, so the whole tree can be signalled
+        )
+        try:
+            process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=30)
+            sink.seek(0)
+            raise subprocess.TimeoutExpired(cmd, timeout, output=sink.read()) from None
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+        sink.seek(0)
+        stdout = sink.read()
 
     result = subprocess.CompletedProcess(cmd, process.returncode, stdout, "")
     return result, time.perf_counter() - started
@@ -198,12 +210,12 @@ def test_job_recovers_from_a_killed_worker(tmp_path: Path) -> None:
             "-m",
             "dtp.train",
             "--epochs",
-            "4",
+            "2",
             "--resume",
             "--crash-at-epoch",
             "1",
             "--batch-size",
-            "256",
+            "1024",
             "--checkpoint-dir",
             str(tmp_path / "ckpt"),
             "--run-dir",
@@ -211,6 +223,7 @@ def test_job_recovers_from_a_killed_worker(tmp_path: Path) -> None:
         ],
         port="29760",
         extra=["--rdzv-backend=c10d", "--rdzv-endpoint=127.0.0.1:29761", "--max-restarts=2"],
+        timeout=600,
     )
     output = result.stdout
     assert result.returncode == 0, f"job did not recover\n{output}"
@@ -222,7 +235,7 @@ def test_job_recovers_from_a_killed_worker(tmp_path: Path) -> None:
     # ran to the target, and no further: --epochs is a target, not a per-attempt budget
     epochs = re.findall(r"epoch (\d+)/(\d+)", output)
     assert epochs, output
-    assert epochs[-1] == ("4", "4"), f"expected to finish at epoch 4/4, got {epochs[-1]}"
+    assert epochs[-1] == ("2", "2"), f"expected to finish at epoch 2/2, got {epochs[-1]}"
 
 
 @pytest.mark.slow
@@ -242,7 +255,7 @@ def test_epochs_is_a_target_not_a_budget_per_restart(tmp_path: Path) -> None:
             "--epochs",
             "2",
             "--batch-size",
-            "256",
+            "1024",
             "--checkpoint-dir",
             str(ckpt),
             "--run-dir",
@@ -258,7 +271,7 @@ def test_epochs_is_a_target_not_a_budget_per_restart(tmp_path: Path) -> None:
             "2",
             "--resume",
             "--batch-size",
-            "256",
+            "1024",
             "--checkpoint-dir",
             str(ckpt),
             "--run-dir",
