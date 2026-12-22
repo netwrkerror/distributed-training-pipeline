@@ -29,7 +29,7 @@ inference, this one is training. `src/dtp/manifest.py` is copied from it, with a
 | A7 | Resume | ✅ |
 | A8 | Fault injection and recovery | ✅ |
 | **B — Measure and fix the input pipeline** | | |
-| B1 | DataLoader-only throughput harness | ⬜ |
+| B1 | DataLoader-only throughput harness | ✅ |
 | B2 | Find and explain the knee | ⬜ |
 | B3 | `persistent_workers` on short epochs | ⬜ |
 | B4 | Shard repacker | ⬜ |
@@ -51,6 +51,7 @@ make ddp        # the same loop across 4 gloo processes
 make resume     # continue from the latest checkpoint
 make check-ddp  # assert DDP really averages gradients across ranks
 make check-sampler  # assert the ranks partition the dataset exactly
+make bench      # DataLoader throughput vs num_workers
 make test       # fast tests
 make test-all   # everything, including the 4-process run
 ```
@@ -90,6 +91,11 @@ One line each; the reasoning behind them is in the merged PR descriptions.
   independent of the collective timeout) rather than hanging. An uneven split kills nothing:
   all ranks stay healthy while one sits in `all_reduce` and the rest sit in `barrier`, until
   gloo's timeout — 30 minutes by default.
+- **More DataLoader workers make this pipeline monotonically slower**, which is the opposite of
+  what the sweep was built to find: 319 rec/s at `num_workers=0` against 89.7 at 8, with a 0.2%
+  noise floor. Ordering and thread oversubscription were both ruled out by re-measurement. At
+  2.86ms of decode per record against a 49KB tensor shipped per record, the working hypothesis is
+  that inter-process transfer costs more than the work it parallelises — B2 owes that a test.
 - **DDP synchronises gradients, not state.** BatchNorm running statistics diverge 7.07e-03 across
   ranks even with `broadcast_buffers=True`, so a rank-0 checkpoint is an incomplete snapshot of a
   distributed run — which is why a DDP resume is continuous but not bit-exact.

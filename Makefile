@@ -1,4 +1,4 @@
-.PHONY: install lint fmt test test-all hello probe doctor crops train ddp resume fault-kill fault-uneven recover check-ddp check-sampler check
+.PHONY: install lint fmt test test-all hello probe doctor crops train ddp bench resume fault-kill fault-uneven recover check-ddp check-sampler check
 
 NPROC ?= 4
 
@@ -7,6 +7,9 @@ DTP_NUSCENES_ROOT ?= /Users/nabh/workspace/repos/github/ray-multimodal-pipeline/
 CROPS             ?= data/crops.jsonl
 CKPT              ?= checkpoints
 EPOCHS            ?= 10
+WORKERS           ?= 0,1,2,4,8
+REPEATS           ?= 5
+BENCH_OUT         ?= data/benchmarks/loader.csv
 
 # Workarounds for a host that cannot resolve its own hostname; see `make doctor`.
 # --local-addr stops the elastic agent advertising an unresolvable FQDN to its workers.
@@ -67,6 +70,10 @@ recover:            ## A8 done-when: survive a killed worker and resume from che
 	$(GLOO_ENV) uv run torchrun --rdzv-backend=c10d --rdzv-endpoint=127.0.0.1:29500 \
 		--local-addr=127.0.0.1 --max-restarts=2 --nproc_per_node=$(NPROC) \
 		-m dtp.train --epochs $(EPOCHS) --resume --crash-at-epoch 2
+
+bench:              ## B1: DataLoader-only throughput vs num_workers
+	uv run python -m dtp.bench --workers $(WORKERS) --repeats $(REPEATS) \
+		--out $(BENCH_OUT)
 
 probe:              ## report how DataLoader workers are started on this machine
 	uv run python -m dtp.probe
